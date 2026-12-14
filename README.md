@@ -6,6 +6,10 @@ integrations, process automation, data analytics).
 - **`/` — request form.** Managers/executives fill in the visible fields. Executive Sponsor and Sponsor Email are
   **not shown on the form**: they are taken from the Microsoft SSO sign-in and set server-side (the browser cannot
   override them), then appear in the admin table, audit log and notification email.
+- **Signed-in user and sign out.** Every page shows the signed-in user's name at the top right with a **Sign out**
+  button. Sign out ends the Microsoft session and returns to a "You have signed out" screen; nothing loads (no form,
+  no data) until they click **Sign in**. It returns to the page's own URL, which is already a registered redirect URI,
+  so no Entra change is needed. With local dev auth the name is shown but there is no Sign out button.
 - **`/admin` — admin table.** Every field is a column and is editable inline (drop-downs for Priority, Status,
   Risk, Category). Each cell saves when you leave it. Sort by clicking a header, drag headers to reorder columns
   (saved per admin), and narrow the table with the search box or the **Filters** panel: text "contains" boxes,

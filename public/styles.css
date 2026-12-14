@@ -792,6 +792,28 @@ select option {
     align-items: center;
     gap: 14px;
 }
+.user-menu {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+.user-name {
+    font-size: 14px;
+    color: var(--muted);
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.sign-out {
+    padding: 6px 12px;
+}
+.signed-out {
+    max-width: 420px;
+    margin: 20vh auto 0;
+    padding: 24px;
+    text-align: center;
+}
 .theme-toggle {
     width: 36px;
     height: 36px;

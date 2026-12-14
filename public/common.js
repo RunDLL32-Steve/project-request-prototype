@@ -6,6 +6,10 @@ let msalApp = null;
 let authConfig = null;
 let account = null;
 
+// Set when the user clicks Sign out, so the page that loads afterwards asks them to sign in
+// again instead of silently starting a new session.
+const SIGNED_OUT_KEY = "signedOut";
+
 function loadScript(src) {
     return new Promise((resolve, reject) => {
         const s = document.createElement("script");
@@ -32,7 +36,11 @@ export async function initAuth({ redirectPath } = {}) {
                 : "LOCAL DEV";
         document.body.prepend(b);
     }
-    if (authConfig.devAuth) return;
+    if (authConfig.devAuth) {
+        const me = await api("/api/me");
+        renderUserMenu(me.name || me.email, null);
+        return;
+    }
     if (!authConfig.clientId)
         throw new Error("SSO is not configured on the server.");
     await loadScript(MSAL_URL);
@@ -50,9 +58,72 @@ export async function initAuth({ redirectPath } = {}) {
     const result = await msalApp.handleRedirectPromise();
     account = result?.account || msalApp.getAllAccounts()[0] || null;
     if (!account) {
+        if (sessionStorage.getItem(SIGNED_OUT_KEY)) {
+            showSignedOutScreen();
+            await new Promise(() => {}); // nothing loads until they sign in again
+        }
         await msalApp.loginRedirect({ scopes: [authConfig.scope] });
         await new Promise(() => {}); // page navigates away
     }
+    renderUserMenu(account.name || account.username, signOut);
+}
+
+async function signOut() {
+    sessionStorage.setItem(SIGNED_OUT_KEY, "1");
+    // Ends the Microsoft session too, then returns to this page (a registered redirect URI),
+    // which shows the signed-out screen.
+    await msalApp.logoutRedirect({
+        account,
+        postLogoutRedirectUri:
+            window.location.origin + window.location.pathname,
+    });
+}
+
+/** Signed-in user's name and a Sign out button, at the top right of the page header. */
+function renderUserMenu(name, onSignOut) {
+    const bar = document.querySelector("header.top .top-right");
+    if (!bar || document.getElementById("userMenu")) return;
+    const box = document.createElement("span");
+    box.id = "userMenu";
+    box.className = "user-menu";
+    const who = document.createElement("span");
+    who.className = "user-name";
+    who.textContent = name;
+    who.title = "Signed in as " + name;
+    box.append(who);
+    if (onSignOut) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-secondary sign-out";
+        btn.textContent = "Sign out";
+        btn.onclick = () => {
+            btn.disabled = true;
+            onSignOut().catch(() => (btn.disabled = false));
+        };
+        box.append(btn);
+    }
+    bar.prepend(box);
+}
+
+/** Full-page notice shown after Sign out; the app stays hidden until they sign in again. */
+function showSignedOutScreen() {
+    document.body.replaceChildren();
+    const wrap = document.createElement("main");
+    wrap.className = "signed-out";
+    const h = document.createElement("h1");
+    h.textContent = "You have signed out";
+    const p = document.createElement("p");
+    p.textContent = "Sign in again to use the Technology Request form.";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "Sign in";
+    btn.onclick = async () => {
+        btn.disabled = true;
+        sessionStorage.removeItem(SIGNED_OUT_KEY);
+        await msalApp.loginRedirect({ scopes: [authConfig.scope] });
+    };
+    wrap.append(h, p, btn);
+    document.body.append(wrap);
 }
 
 async function getToken() {
