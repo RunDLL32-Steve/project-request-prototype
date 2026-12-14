@@ -6,12 +6,19 @@ import { createAuth } from "./auth.js";
 import { AUDIT_ACTIONS, buildAuditEntry } from "./audit.js";
 import { validateSavedFilter, MAX_SAVED } from "./saved-filters.js";
 import { FIELDS, FIELD_BY_KEY, SUBMITTER_KEYS, coerce } from "./schema.js";
+import { mapPortfolioRecords } from "./portfolio-import.js";
+import { readPortfolioSheet } from "./portfolio-xlsx.js";
 
 const publicDir = path.join(
     path.dirname(fileURLToPath(import.meta.url)),
     "..",
     "public",
 );
+
+// The workbook travels as base64 inside a JSON body: 3 MB of file is about 4 MB of JSON, safely under the
+// 6 MB limit on a synchronous Lambda invocation (API Gateway's own limit is 10 MB).
+const MAX_IMPORT_BYTES = 3 * 1024 * 1024;
+const IMPORT_BODY_LIMIT = "5mb";
 
 const AUDIT_DEFAULT_PAGE_SIZE = 50;
 const AUDIT_MAX_PAGE_SIZE = 200;
@@ -22,7 +29,15 @@ const actorOf = (req) => ({ name: req.user.name, email: req.user.email });
 export function createApp({ config, store, mailer, log = console }) {
     const app = express();
     const auth = createAuth(config);
-    app.use(express.json({ limit: "100kb" }));
+    // Every route keeps the 100 kb limit except the import routes, which use the larger limit but only
+    // after authentication and the role checks (so anonymous callers can't make us buffer big bodies).
+    const smallJson = express.json({ limit: "100kb" });
+    const importJson = express.json({ limit: IMPORT_BODY_LIMIT });
+    app.use((req, res, next) =>
+        req.path.startsWith("/api/admin/import")
+            ? next()
+            : smallJson(req, res, next),
+    );
 
     app.get("/healthz", (req, res) => res.json({ ok: true }));
 
@@ -278,6 +293,110 @@ export function createApp({ config, store, mailer, log = console }) {
         },
     );
 
+    // ---- Portfolio upload (Admin + Uploader) ----
+    // Decode the uploaded workbook, map and validate it, and work out which Project IDs are new
+    // and which already exist. Throws an ImportRequestError (400) for a bad request or workbook.
+    async function readImport(body) {
+        const { fileName, contentBase64 } = body || {};
+        if (typeof fileName !== "string" || !fileName.trim())
+            throw importRequestError("fileName is required");
+        if (typeof contentBase64 !== "string" || !contentBase64)
+            throw importRequestError("contentBase64 is required");
+        const buffer = Buffer.from(contentBase64, "base64");
+        if (!buffer.length) throw importRequestError("The file is empty");
+        if (buffer.length > MAX_IMPORT_BYTES)
+            throw importRequestError("The file is larger than 3 MB");
+        let records, headers;
+        try {
+            ({ records, headers } = await readPortfolioSheet(buffer));
+        } catch (e) {
+            if (e.name === "WorkbookError") throw importRequestError(e.message);
+            throw e;
+        }
+        const { rows, problems, cleaned, unknownColumns, missingColumns } =
+            mapPortfolioRecords(records, headers);
+        const existingIds = new Set(
+            (await store.list()).map((row) => row.projectId),
+        );
+        const ids = rows.map((row) => row.projectId);
+        return {
+            fileName: fileName.trim(),
+            rows,
+            problems,
+            cleaned,
+            unknownColumns,
+            missingColumns,
+            projectCount: rows.length,
+            minId: ids.length ? Math.min(...ids) : null,
+            maxId: ids.length ? Math.max(...ids) : null,
+            newIds: ids.filter((id) => !existingIds.has(id)),
+            overwriteIds: ids.filter((id) => existingIds.has(id)),
+        };
+    }
+    const importRequestError = (message) =>
+        Object.assign(new Error(message), { name: "ImportRequestError" });
+    const importErrors = (res, next) => (e) =>
+        e.name === "ImportRequestError"
+            ? res.status(400).json({ error: e.message })
+            : next(e);
+
+    app.post(
+        "/api/admin/import/preview",
+        auth.requireAdmin,
+        auth.requireUploader,
+        importJson,
+        async (req, res, next) => {
+            try {
+                const { rows, ...report } = await readImport(req.body);
+                res.json({ ok: report.problems.length === 0, ...report });
+            } catch (e) {
+                importErrors(res, next)(e);
+            }
+        },
+    );
+
+    app.post(
+        "/api/admin/import/apply",
+        auth.requireAdmin,
+        auth.requireUploader,
+        importJson,
+        async (req, res, next) => {
+            try {
+                const parsed = await readImport(req.body);
+                if (parsed.problems.length)
+                    return res.status(400).json({
+                        error: "The workbook has validation problems",
+                        problems: parsed.problems,
+                    });
+                const result = await store.importRows(
+                    parsed.rows,
+                    actorOf(req),
+                    { fileName: parsed.fileName },
+                );
+                res.json({
+                    written: result.written,
+                    newCount: result.newIds.length,
+                    overwrittenCount: result.overwrittenIds.length,
+                    snapshot: result.snapshot,
+                });
+            } catch (e) {
+                // A write that failed part-way may have overwritten rows: return the backup copies so
+                // the user is not left without them.
+                if (
+                    Array.isArray(e.snapshot) &&
+                    e.name !== "ImportRequestError"
+                ) {
+                    log.error(e);
+                    return res.status(500).json({
+                        error: "The refresh stopped part-way, so some projects may already be overwritten.",
+                        snapshot: e.snapshot,
+                    });
+                }
+                importErrors(res, next)(e);
+            }
+        },
+    );
+
     // Audit log: every save, edit and delete with who made it and when (UTC), newest first.
     app.get(
         "/api/admin/audit-log",
@@ -319,6 +438,15 @@ export function createApp({ config, store, mailer, log = console }) {
     );
 
     app.use((err, req, res, next) => {
+        // Body-parser rejections (too large, malformed JSON) carry a 4xx status: pass that on.
+        if (err.status >= 400 && err.status < 500) {
+            return res.status(err.status).json({
+                error:
+                    err.type === "entity.too.large"
+                        ? "The request is too large"
+                        : "Bad request",
+            });
+        }
         log.error(err);
         res.status(500).json({ error: "Internal server error" });
     });

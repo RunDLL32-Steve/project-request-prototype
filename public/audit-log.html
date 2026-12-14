@@ -64,6 +64,7 @@
                 "request.restored": "Record restored",
                 "savedFilter.saved": "Saved filter saved",
                 "savedFilter.deleted": "Saved filter deleted",
+                "portfolio.imported": "Portfolio uploaded",
             };
 
             let fieldLabels = {}; // field key -> label, from /api/schema
@@ -102,6 +103,10 @@
                             : entry.details?.name || "";
                     case "savedFilter.deleted":
                         return entry.details?.name || "";
+                    case "portfolio.imported": {
+                        const d = entry.details || {};
+                        return `${d.fileName}: ${d.projectCount} projects (${d.newCount} new, ${d.overwrittenCount} overwritten)`;
+                    }
                     default:
                         return "";
                 }

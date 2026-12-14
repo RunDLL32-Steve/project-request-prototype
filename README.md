@@ -3,8 +3,9 @@
 Intake form and admin table for new STS technology project requests (vendor systems, custom software,
 integrations, process automation, data analytics).
 
-- **`/` — request form.** Managers/executives fill in the visible fields. Executive Sponsor and Sponsor Email
-  come from the Microsoft SSO sign-in and are set server-side (the browser cannot override them).
+- **`/` — request form.** Managers/executives fill in the visible fields. Executive Sponsor and Sponsor Email are
+  **not shown on the form**: they are taken from the Microsoft SSO sign-in and set server-side (the browser cannot
+  override them), then appear in the admin table, audit log and notification email.
 - **`/admin` — admin table.** Every field is a column and is editable inline (drop-downs for Priority, Status,
   Risk, Category). Each cell saves when you leave it. Sort by clicking a header, drag headers to reorder columns
   (saved per admin), and narrow the table with the search box or the **Filters** panel: text "contains" boxes,
@@ -20,7 +21,7 @@ integrations, process automation, data analytics).
   until you **Restore** it (the ↩ button or **Restore** in the panel). Requests are never hard-deleted and their
   Project IDs are never reused. Clear all returns the filters to that default (Is Deleted? = No).
 - **`/audit-log` — audit log** (admin only, linked from the admin header). Every request submission, field edit
-  (old → new value), request delete/restore, and saved-filter save/delete, with who made it and when. Stored in UTC, shown in your local
+  (old → new value), request delete/restore, portfolio upload, and saved-filter save/delete, with who made it and when. Stored in UTC, shown in your local
   time zone (hover a time for UTC). Newest first, 50 per page. Each change is written in the same DynamoDB
   transaction as its audit entry, so a request change is never saved without its audit entry (or the reverse). The log
   starts empty at deploy time (nothing earlier was recorded) and column-order changes are not logged.
@@ -41,7 +42,12 @@ src/app.js     Express routes            src/store.js          Storage: DynamoDB
 src/audit.js   Audit entries + paging    src/saved-filters.js  Validation for saved admin filters
 src/auth.js    Entra token validation    src/mailer.js         Notification email (SMTP)
 src/server.js  Local server              src/lambda.js         Lambda handler
-test/          node --test suites        scripts/              Spreadsheet seed tooling (see "Seeding")
+src/request-rules.js  Edit/soft-delete rules shared by both stores
+src/portfolio-xlsx.js, portfolio-import.js   Portfolio workbook reader + mapping/validation (admin upload)
+src/config.js  Env-var config            src/secrets.js        Reads the SMTP password from Secrets Manager
+test/          node --test suites (fixtures in test/fixtures)
+scripts/       Seeding tooling (see "Seeding"), send-test-email.mjs, make-portfolio-fixture.py (test workbooks)
+docs/superpowers/   Design specs and implementation plans for each feature (audit log, saved filters, soft delete, ...)
 template.yaml  SAM template (3 DynamoDB tables + Lambda + HTTP API + CloudFront)
 samconfig.toml SAM deploy settings: default = nonprod, `prod` = production
 ```
@@ -52,9 +58,13 @@ To add or rename a field, edit `src/schema.js` only.
 
 ```bash
 npm install
-cp .env.example .env      # defaults are fine for local: DEV_AUTH=true, no DynamoDB, email off
+cp .env.example .env      # Windows PowerShell: Copy-Item .env.example .env
 npm start                 # http://localhost:3000   (admin: http://localhost:3000/admin)
 ```
+
+**Prerequisites:** Node 18 or newer and npm. Nothing else is needed locally: no AWS account, Entra registration or
+database. The defaults in `.env.example` are fine (`DEV_AUTH=true`, no DynamoDB, email off). Stop the server with
+Ctrl+C; change `PORT` in `.env` if 3000 is taken.
 
 - **Sign-in is faked locally** (`DEV_AUTH=true`): you are `DEV_USER_NAME` / `DEV_USER_EMAIL`, and you are always an admin. This bypass is ignored whenever `NODE_ENV=production` (always set on Lambda).
 - **Storage is local files** in `data/` (git-ignored): `requests.json`, `prefs.json` (column order + saved filters) and
@@ -63,6 +73,10 @@ npm start                 # http://localhost:3000   (admin: http://localhost:300
   together) and `AWS_REGION`, and have AWS credentials available (e.g. `aws login` / a profile).
 - **Email is off** while `NOTIFY_TRANSPORT=none`.
 - `npm run dev` restarts on file changes.
+- To try the **portfolio upload** locally, you are an Admin and an Uploader by default; use a `.xlsx` like the ones in
+  `test/fixtures/` (see [Uploading the portfolio spreadsheet](#uploading-the-portfolio-spreadsheet-admin-page)).
+- To test the **real Microsoft sign-in** locally, set `DEV_AUTH=false`, fill in `ENTRA_TENANT_ID` / `ENTRA_CLIENT_ID`,
+  and add `http://localhost:3000/` and `http://localhost:3000/admin` as redirect URIs (step D below).
 
 ### Tests and formatting
 
@@ -136,14 +150,16 @@ first, then come back and add the URIs from the `AppUrl` stack output.
 
 **F. Create the app roles**
 
-1. **App roles → Create app role**, twice:
+1. **App roles → Create app role**, three times:
 
-    | Display name | Value (must match exactly) | Allowed member types | Description                                  |
-    | ------------ | -------------------------- | -------------------- | -------------------------------------------- |
-    | Default      | `Default`                  | Users/Groups         | Can sign in and submit technology requests   |
-    | Admin        | `Admin`                    | Users/Groups         | Can use the admin area and edit all requests |
+    | Display name | Value (must match exactly) | Allowed member types | Description                                   |
+    | ------------ | -------------------------- | -------------------- | --------------------------------------------- |
+    | Default      | `Default`                  | Users/Groups         | Can sign in and submit technology requests    |
+    | Admin        | `Admin`                    | Users/Groups         | Can use the admin area and edit all requests  |
+    | Uploader     | `Uploader`                 | Users/Groups         | With Admin: can upload the portfolio workbook |
 
-    Both enabled. The **Value** is what the app reads from the token (`ENTRA_USER_ROLE` / `ENTRA_ADMIN_ROLE`).
+    All enabled. The **Value** is what the app reads from the token (`ENTRA_USER_ROLE` / `ENTRA_ADMIN_ROLE` /
+    `ENTRA_UPLOADER_ROLE`). `Uploader` only works **together with `Admin`**: assign both roles to the people who may refresh the portfolio.
 
 **G. Assign people to the roles** (this is how access is controlled)
 
@@ -227,14 +243,30 @@ origin), `DistributionId`, `TableName`, `UserPrefsTableName`, `AuditLogTableName
 
 Do this in non-prod after every deploy, and again in prod.
 
-1. Open `AppUrl` — you should be redirected to Microsoft sign-in, then see the form with your name/email filled in.
-2. Submit a test request; the confirmation shows its Project ID.
+1. Open `AppUrl` — you should be redirected to Microsoft sign-in, then see the form (your name/email are not shown; they are recorded automatically).
+2. Submit a test request; the confirmation shows its Project ID. In `/admin` it should list you as Executive Sponsor.
 3. Open `/admin` — the row should appear; edit a cell and reload to confirm it persisted.
 4. Open **Audit Log** from the admin header — the submission and your edit should be listed with your name and the
    time in your local time zone (hover the time for UTC).
 5. Check Lambda logs in CloudWatch (`/aws/lambda/<stack>-AppFunction-...`) for errors. An audit-write failure makes
    the save fail (nothing is saved without its audit entry), so an unexpected 500 on save usually means the Lambda
    cannot reach the audit table: check `AUDIT_TABLE` and its IAM permission first.
+
+### Uploading the portfolio spreadsheet (admin page)
+
+Users holding **both** the `Admin` and `Uploader` Entra roles see an **Upload portfolio** button on the admin page
+(everyone else does not, and the API returns 403). Choose the `.xlsx` (sheet `Project Summary`, headers on row 3, max
+3 MB) and the app shows a report: how many projects are new, how many will be overwritten, and any cells it had to blank.
+Nothing is written until **Confirm refresh**.
+
+- **Full replace by Project ID:** every project in the file overwrites the stored row with the same ID, including edits
+  made in the app and deleted flags. Rows whose ID is not in the file (for example new requests) are left alone and
+  nothing is deleted. The ID counter only moves up.
+- **Backup:** when you confirm, the browser downloads a JSON snapshot of the rows that were overwritten.
+- **Audit log:** one `Portfolio uploaded` entry (who, file name, counts).
+- **Validation:** a workbook with problems (unknown drop-down values, bad Project IDs, no projects) cannot be applied.
+  A lone `-` in a number/date cell is treated as empty; other free text in those cells is blanked and kept in Key Risks / Issues.
+- **Local dev:** `DEV_UPLOADER=false` shows the page as an Admin who is not an Uploader.
 
 ### Seeding the requests table from the portfolio spreadsheet
 
@@ -246,7 +278,8 @@ node scripts/seed-projects.mjs projects.json                          # DRY RUN:
 node scripts/seed-projects.mjs projects.json --apply --table <requests table name>   # uses your `aws login` session
 ```
 
-Re-running is safe: existing Project IDs are never overwritten. Seeding writes straight to the requests table, so
+Re-running is safe: existing Project IDs are never overwritten (add `--replace` to overwrite them; it backs the table up
+first, `--backup-dir` chooses where). Seeding writes straight to the requests table, so
 seeded rows have **no audit-log entries**.
 
 ## Data model
@@ -262,7 +295,7 @@ Three DynamoDB tables (local files with the same shapes in `data/`):
 - **Audit log** — append-only. Partition key `auditPartition` (always `AUDIT`), sort key `sortKey`
   (`<UTC ISO time>#<id>`, so a descending query is newest first). Each entry has `id`, `at` (UTC ISO), `actorName`,
   `actorEmail`, `action` (`request.created`, `request.updated`, `request.deleted`, `request.restored`,
-  `savedFilter.saved`, `savedFilter.deleted`) and
+  `portfolio.imported`, `savedFilter.saved`, `savedFilter.deleted`) and
   `projectId` / `field` / `oldValue` / `newValue` / `details` as relevant. A request edit writes one entry per field
   that actually changed. Saving a value that is already there writes nothing.
 
@@ -275,8 +308,10 @@ notification email.
 
 Request fields (in `src/schema.js`):
 
-- **Submitted on the form:** Request Date, Project Name, Executive Sponsor, Sponsor Email, Project Category,
-  Business Reason / Problem Statement, Expected Benefit, Estimated Annual $ Benefit or Savings (+ `submittedAt` timestamp).
+- **Entered on the form:** Request Date, Project Name, Project Category, Business Reason / Problem Statement,
+  Expected Benefit, Estimated Annual $ Benefit or Savings.
+- **Set by the server on submit:** Executive Sponsor and Sponsor Email (from the SSO identity; not on the form),
+  plus a `submittedAt` timestamp.
 - **Admin-only (blank on submit):** Priority (High/Medium/Low), Status (starts `New`; New, Closed Not Needed,
   Expanding, Future, In Work, Maintain, Complete), the budget/cost/hours fields, Start / Est. Completion /
   Original Target dates, Risk to Est. Completion Date (Green/Yellow/Red), Overall Status, Key Risks / Issues.
@@ -287,6 +322,7 @@ Cost, total and variance fields are plain editable values; nothing is auto-calcu
 
 After a request is saved, an email goes to `NOTIFY_TO`:
 
+- **Local check:** `npm run send-test-email` (needs SMTP settings; see the network note below).
 - **Subject:** `New Technology Project Request - <Executive Sponsor> - <Project Name>`
 - **Body:** every field, one `Label: value` line per field.
 
@@ -312,7 +348,7 @@ Web requests can never trigger the self-test; it needs permission to invoke the 
 ## Configuration reference
 
 See `.env.example` for all environment variables (`PORT`, `ENTRA_*`, `DEV_AUTH`, `DEV_USER_*`, `DDB_TABLE`,
-`PREFS_TABLE`, `AUDIT_TABLE`, `AWS_REGION`, `NOTIFY_*`, `SMTP_*`, `WORKMAIL_PASSWORD`, `APP_ENV`). When deployed, the
+`ENTRA_UPLOADER_ROLE`, `DEV_UPLOADER`, `PREFS_TABLE`, `AUDIT_TABLE`, `AWS_REGION`, `NOTIFY_*`, `SMTP_*`, `WORKMAIL_PASSWORD`, `APP_ENV`). When deployed, the
 SAM template sets the table names, `APP_ENV` and the Entra IDs for you. The three table variables must be set
 together: the server refuses to start with `DDB_TABLE` set but `PREFS_TABLE` or `AUDIT_TABLE` missing.
 
@@ -320,17 +356,18 @@ together: the server refuses to start with `DDB_TABLE` set but `PREFS_TABLE` or 
 
 All `/api/*` routes need a valid Entra bearer token (except `GET /api/auth/config`, the sign-in bootstrap).
 
-| Route                                 | Who                | Purpose                                                                                                                                                                                                                          |
-| ------------------------------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/me`, `GET /api/schema`      | any signed-in user | Current user; field definitions                                                                                                                                                                                                  |
-| `POST /api/requests`                  | any signed-in user | Submit a request                                                                                                                                                                                                                 |
-| `GET /api/admin/requests`             | admin              | List all requests                                                                                                                                                                                                                |
-| `PATCH /api/admin/requests/:id`       | admin              | Update fields of a request. `{ "isDeleted": "Yes" }` soft-deletes and `{ "isDeleted": "No" }` restores. `409` if it kept changing under you (reload and retry), or if the request is deleted (only an exact restore is accepted) |
-| `GET`, `PUT /api/admin/prefs`         | admin              | Your column order (and, on GET, your saved filters)                                                                                                                                                                              |
-| `POST /api/admin/saved-filters`       | admin              | Save a filter set (`{ name, filters, search }`); the same name replaces it. Returns the list                                                                                                                                     |
-| `DELETE /api/admin/saved-filters/:id` | admin              | Delete one of your saved filters. Returns the list                                                                                                                                                                               |
-| `GET /api/admin/audit-log`            | admin              | Audit entries, newest first: `?limit=` (1-200, default 50) and `?cursor=` from the previous `nextCursor`                                                                                                                         |
-| `GET /healthz`                        | public             | Liveness                                                                                                                                                                                                                         |
+| Route                                      | Who                | Purpose                                                                                                                                                                                                                          |
+| ------------------------------------------ | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/me`, `GET /api/schema`           | any signed-in user | Current user; field definitions                                                                                                                                                                                                  |
+| `POST /api/requests`                       | any signed-in user | Submit a request                                                                                                                                                                                                                 |
+| `GET /api/admin/requests`                  | admin              | List all requests                                                                                                                                                                                                                |
+| `PATCH /api/admin/requests/:id`            | admin              | Update fields of a request. `{ "isDeleted": "Yes" }` soft-deletes and `{ "isDeleted": "No" }` restores. `409` if it kept changing under you (reload and retry), or if the request is deleted (only an exact restore is accepted) |
+| `GET`, `PUT /api/admin/prefs`              | admin              | Your column order (and, on GET, your saved filters)                                                                                                                                                                              |
+| `POST /api/admin/saved-filters`            | admin              | Save a filter set (`{ name, filters, search }`); the same name replaces it. Returns the list                                                                                                                                     |
+| `DELETE /api/admin/saved-filters/:id`      | admin              | Delete one of your saved filters. Returns the list                                                                                                                                                                               |
+| `POST /api/admin/import/preview`, `/apply` | admin + Uploader   | Portfolio upload: body `{ fileName, contentBase64 }`. `preview` validates and reports, writing nothing; `apply` replaces rows by Project ID and returns the overwritten rows as `snapshot`                                       |
+| `GET /api/admin/audit-log`                 | admin              | Audit entries, newest first: `?limit=` (1-200, default 50) and `?cursor=` from the previous `nextCursor`                                                                                                                         |
+| `GET /healthz`                             | public             | Liveness                                                                                                                                                                                                                         |
 
 ## Known gaps
 

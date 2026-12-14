@@ -15,6 +15,7 @@ import {
     ScanCommand,
     QueryCommand,
     TransactWriteCommand,
+    BatchWriteCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { FIELDS } from "./schema.js";
 import { assertEditable, withDefaults } from "./request-rules.js";
@@ -63,12 +64,44 @@ const auditPut = (auditTable, entry) => ({
     },
 });
 
+// DynamoDB takes at most 25 puts per batch write and may hand some back unprocessed.
+const BATCH_SIZE = 25;
+const MAX_BATCH_ATTEMPTS = 5;
+
+/** What an import will do: which file rows are new, which replace a stored row. */
+function classifyImport(rows, existingRows) {
+    const existingIds = new Set(existingRows.map((r) => r.projectId));
+    const fileIds = new Set(rows.map((r) => r.projectId));
+    return {
+        newIds: rows
+            .map((r) => r.projectId)
+            .filter((id) => !existingIds.has(id)),
+        overwrittenIds: rows
+            .map((r) => r.projectId)
+            .filter((id) => existingIds.has(id)),
+        snapshot: existingRows.filter((r) => fileIds.has(r.projectId)),
+    };
+}
+
+/** The audit entry for one portfolio upload. */
+function importAuditEntry(actor, meta, rows, { newIds, overwrittenIds }) {
+    return buildAuditEntry(actor, AUDIT_ACTIONS.portfolioImported, {
+        details: {
+            fileName: meta.fileName,
+            projectCount: rows.length,
+            newCount: newIds.length,
+            overwrittenCount: overwrittenIds.length,
+        },
+    });
+}
+
 /** `doc` can be injected for tests. */
 export function createDdbStore({
     table,
     prefsTable,
     auditTable,
     region,
+    retryDelayMs = 200,
     doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region }), {
         marshallOptions: { removeUndefinedValues: true },
     }),
@@ -209,6 +242,66 @@ export function createDdbStore({
                 { name: "EditConflict" },
             );
         },
+        // Replace-by-Project-ID refresh from the portfolio workbook. Not one transaction (far more than
+        // 100 rows): the ID counter is raised first (so a new request can never be issued an ID that an
+        // imported row is about to take), then rows go in batches and the audit entry last, so an
+        // interrupted import leaves no audit entry and can simply be run again (the puts are idempotent).
+        async importRows(rows, actor, meta) {
+            const plan = classifyImport(rows, await this.list());
+            try {
+                const maxId = Math.max(...rows.map((r) => r.projectId));
+                try {
+                    await doc.send(
+                        new UpdateCommand({
+                            TableName: table,
+                            Key: { projectId: COUNTER_ID },
+                            UpdateExpression: "SET lastId = :v",
+                            ConditionExpression:
+                                "attribute_not_exists(lastId) OR lastId < :v",
+                            ExpressionAttributeValues: { ":v": maxId },
+                        }),
+                    );
+                } catch (e) {
+                    if (e.name !== "ConditionalCheckFailedException") throw e;
+                }
+                for (let i = 0; i < rows.length; i += BATCH_SIZE) {
+                    let pending = rows
+                        .slice(i, i + BATCH_SIZE)
+                        .map((Item) => ({ PutRequest: { Item } }));
+                    for (let attempt = 1; pending.length; attempt++) {
+                        if (attempt > MAX_BATCH_ATTEMPTS)
+                            throw new Error(
+                                "DynamoDB did not accept every row of the import; run it again",
+                            );
+                        if (attempt > 1)
+                            await new Promise((r) =>
+                                setTimeout(r, retryDelayMs * attempt),
+                            );
+                        const r = await doc.send(
+                            new BatchWriteCommand({
+                                RequestItems: { [table]: pending },
+                            }),
+                        );
+                        pending = r?.UnprocessedItems?.[table] ?? [];
+                    }
+                }
+                await doc.send(
+                    new PutCommand({
+                        TableName: auditTable,
+                        Item: {
+                            auditPartition: AUDIT_PARTITION,
+                            ...importAuditEntry(actor, meta, rows, plan),
+                        },
+                    }),
+                );
+            } catch (e) {
+                // Some rows may already be overwritten: hand the pre-import copies back so the
+                // caller can still give the user their backup.
+                e.snapshot = plan.snapshot;
+                throw e;
+            }
+            return { written: rows.length, ...plan };
+        },
         // Per-admin preferences: one item per user (partition key userId).
         async getPrefs(userId) {
             const r = await doc.send(
@@ -331,6 +424,20 @@ export function createFileStore(dir) {
                     ),
                 );
                 return row;
+            }),
+        importRows: (rows, actor, meta) =>
+            locked(async () => {
+                const d = await readJson(file, { lastId: 0, rows: [] });
+                const plan = classifyImport(rows, d.rows);
+                const replaced = new Set(rows.map((r) => r.projectId));
+                d.rows = [
+                    ...d.rows.filter((r) => !replaced.has(r.projectId)),
+                    ...rows,
+                ].sort((a, b) => a.projectId - b.projectId);
+                d.lastId = Math.max(d.lastId, ...rows.map((r) => r.projectId));
+                await writeJson(file, d);
+                await appendAudit([importAuditEntry(actor, meta, rows, plan)]);
+                return { written: rows.length, ...plan };
             }),
         getPrefs: async (userId) =>
             (await readJson(prefsFile, {}))[userId] || null,

@@ -55,6 +55,22 @@
                         hidden
                     ></div>
                 </span>
+                <button
+                    type="button"
+                    id="uploadBtn"
+                    class="btn-secondary"
+                    aria-haspopup="dialog"
+                    hidden
+                >
+                    Upload portfolio
+                </button>
+                <input
+                    type="file"
+                    id="uploadFile"
+                    accept=".xlsx"
+                    hidden
+                    aria-label="Portfolio workbook (.xlsx)"
+                />
                 <button type="button" id="clearBtn" class="btn-link" hidden>
                     Clear all
                 </button>
@@ -113,6 +129,26 @@
             </div>
             <div id="drawerBody" class="drawer-body"></div>
         </aside>
+
+        <dialog
+            id="uploadDialog"
+            class="upload-dialog"
+            aria-labelledby="uploadTitle"
+        >
+            <h2 id="uploadTitle">Upload portfolio</h2>
+            <p id="uploadFileName" class="upload-file"></p>
+            <div id="uploadReport" class="upload-report" aria-live="polite">
+                Checking the workbook…
+            </div>
+            <div class="upload-actions">
+                <button type="button" id="uploadCancel" class="btn-secondary">
+                    Cancel
+                </button>
+                <button type="button" id="uploadConfirm" disabled>
+                    Confirm refresh
+                </button>
+            </div>
+        </dialog>
 
         <script type="module">
             import { initAuth, api } from "/common.js";
@@ -1229,9 +1265,223 @@
                     closeDrawer();
             });
 
+            // ---- Portfolio upload (only for users with the Admin and Uploader roles) ----
+            const uploadBtn = document.getElementById("uploadBtn");
+            const uploadFile = document.getElementById("uploadFile");
+            const uploadDialog = document.getElementById("uploadDialog");
+            const uploadReport = document.getElementById("uploadReport");
+            const uploadConfirm = document.getElementById("uploadConfirm");
+            let pendingUpload = null; // { fileName, contentBase64 } kept for the Confirm step
+            let uploadBusy = false;
+            let previewSeq = 0; // drops a late preview answer once the user has cancelled or picked another file
+
+            const fileToBase64 = (file) =>
+                new Promise((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onload = () =>
+                        resolve(String(reader.result).split(",")[1] || "");
+                    reader.onerror = () =>
+                        reject(new Error("Could not read the file"));
+                    reader.readAsDataURL(file);
+                });
+
+            const reportLine = (text, className) => {
+                const p = document.createElement("p");
+                if (className) p.className = className;
+                p.textContent = text;
+                return p;
+            };
+            const reportList = (heading, items) => {
+                const box = document.createElement("details");
+                const sum = document.createElement("summary");
+                sum.textContent = `${heading} (${items.length})`;
+                const ul = document.createElement("ul");
+                items.forEach((t) => {
+                    const li = document.createElement("li");
+                    li.textContent = t;
+                    ul.append(li);
+                });
+                box.append(sum, ul);
+                return box;
+            };
+
+            function showReport(report) {
+                const parts = [];
+                if (report.projectCount) {
+                    parts.push(
+                        reportLine(
+                            `${report.projectCount} projects (Project ID ${report.minId}–${report.maxId}): ` +
+                                `${report.newIds.length} new, ${report.overwriteIds.length} will be overwritten.`,
+                        ),
+                        reportLine(
+                            "Overwriting replaces any edits made in this app to those projects, including deleted flags. " +
+                                "Projects not in the file are left as they are. A backup of the overwritten rows downloads when you confirm.",
+                            "upload-warn",
+                        ),
+                    );
+                }
+                if (report.problems.length)
+                    parts.push(
+                        reportLine(
+                            "This workbook cannot be uploaded until these are fixed:",
+                            "upload-err",
+                        ),
+                        reportList("Problems", report.problems),
+                    );
+                if (report.unknownColumns?.length)
+                    parts.push(
+                        reportList(
+                            "Columns in the file that the app does not use (ignored)",
+                            report.unknownColumns,
+                        ),
+                    );
+                if (report.cleaned.length)
+                    parts.push(
+                        reportList(
+                            "Cells blanked, original text kept in Key Risks / Issues",
+                            report.cleaned,
+                        ),
+                    );
+                uploadReport.replaceChildren(...parts);
+                uploadConfirm.disabled = !report.ok;
+            }
+
+            function showUploadError(message) {
+                uploadReport.replaceChildren(reportLine(message, "upload-err"));
+                uploadConfirm.disabled = true;
+            }
+
+            function downloadJson(name, data) {
+                const url = URL.createObjectURL(
+                    new Blob([JSON.stringify(data, null, 1)], {
+                        type: "application/json",
+                    }),
+                );
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = name;
+                document.body.append(a);
+                a.click();
+                a.remove();
+                URL.revokeObjectURL(url);
+            }
+
+            uploadBtn.onclick = () => {
+                uploadFile.value = "";
+                uploadFile.click();
+            };
+            uploadFile.onchange = async () => {
+                const file = uploadFile.files[0];
+                if (!file) return;
+                pendingUpload = null;
+                const seq = ++previewSeq;
+                document.getElementById("uploadFileName").textContent =
+                    file.name;
+                uploadReport.textContent = "Checking the workbook…";
+                uploadConfirm.disabled = true;
+                uploadDialog.showModal();
+                try {
+                    const upload = {
+                        fileName: file.name,
+                        contentBase64: await fileToBase64(file),
+                    };
+                    const report = await api("/api/admin/import/preview", {
+                        method: "POST",
+                        body: upload,
+                    });
+                    if (seq !== previewSeq) return;
+                    pendingUpload = upload;
+                    showReport(report);
+                } catch (e) {
+                    if (seq !== previewSeq) return;
+                    pendingUpload = null;
+                    showUploadError(e.message);
+                }
+            };
+            document.getElementById("uploadCancel").onclick = () => {
+                if (uploadBusy) return;
+                previewSeq++;
+                pendingUpload = null;
+                uploadDialog.close();
+            };
+            uploadDialog.addEventListener("cancel", (e) => {
+                if (uploadBusy) e.preventDefault(); // no Escape mid-write
+            });
+            uploadDialog.addEventListener("close", () => {
+                previewSeq++; // covers Escape too
+                pendingUpload = null;
+            });
+            uploadConfirm.onclick = async () => {
+                if (uploadBusy || !pendingUpload) return;
+                uploadBusy = true;
+                uploadConfirm.disabled = true;
+                uploadReport.replaceChildren(reportLine("Refreshing…"));
+                const backupName = () =>
+                    `portfolio-backup-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+                let result;
+                try {
+                    result = await api("/api/admin/import/apply", {
+                        method: "POST",
+                        body: pendingUpload,
+                    });
+                } catch (e) {
+                    // The write may have stopped part-way: save the backup the server sent back.
+                    const snapshot = e.data?.snapshot;
+                    let saved = false;
+                    if (snapshot?.length) {
+                        try {
+                            downloadJson(backupName(), snapshot);
+                            saved = true;
+                        } catch {}
+                    }
+                    showUploadError(
+                        "The refresh failed: " +
+                            e.message +
+                            (saved
+                                ? " A backup of the original rows was downloaded; keep it. You can run the upload again."
+                                : " You can run the upload again."),
+                    );
+                    uploadBusy = false;
+                    return;
+                }
+                // The server has committed the import. From here nothing may suggest it failed or
+                // invite a second run (which would back up already-overwritten rows).
+                pendingUpload = null;
+                const warnings = [];
+                if (result.snapshot.length) {
+                    try {
+                        downloadJson(backupName(), result.snapshot);
+                    } catch {
+                        warnings.push(
+                            "The backup download did not start, so no backup of the overwritten rows was saved.",
+                        );
+                    }
+                }
+                try {
+                    rows = (await api("/api/admin/requests")).rows;
+                    render();
+                } catch {
+                    warnings.push(
+                        "The table could not be reloaded. Refresh the page to see the new data.",
+                    );
+                }
+                uploadReport.replaceChildren(
+                    reportLine(
+                        `Refreshed ${result.written} projects (${result.newCount} new, ${result.overwrittenCount} overwritten).` +
+                            (result.snapshot.length && !warnings.length
+                                ? " The backup of the overwritten rows was downloaded."
+                                : ""),
+                        "upload-ok",
+                    ),
+                    ...warnings.map((w) => reportLine(w, "upload-warn")),
+                );
+                uploadBusy = false;
+            };
+
             try {
                 await initAuth();
                 const me = await api("/api/me");
+                uploadBtn.hidden = !me.canUpload;
                 if (!me.isAdmin)
                     throw new Error(
                         "You do not have admin access to this page.",

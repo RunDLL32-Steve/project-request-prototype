@@ -57,6 +57,10 @@
                 for (const f of fields.filter(
                     (f) => f.source === "submitter",
                 )) {
+                    // Sponsor name/email are filled server-side from the SSO identity,
+                    // so they are not shown on the form.
+                    if (f.key === "executiveSponsor" || f.key === "sponsorEmail")
+                        continue;
                     const label = document.createElement("label");
                     label.htmlFor = f.key;
                     label.textContent = f.label;
@@ -88,14 +92,6 @@
                     el.id = el.name = f.key;
                     el.required = !!f.required;
                     if (f.key === "requestDate") el.value = today;
-                    if (f.key === "executiveSponsor") {
-                        el.value = me.name;
-                        el.readOnly = true;
-                    }
-                    if (f.key === "sponsorEmail") {
-                        el.value = me.email;
-                        el.readOnly = true;
-                    }
                     form.append(label, f.type === "date" ? dateField(el) : el);
                 }
                 const btn = document.createElement("button");
@@ -120,8 +116,6 @@
                         );
                         form.reset();
                         form.requestDate.value = today;
-                        form.executiveSponsor.value = me.name;
-                        form.sponsorEmail.value = me.email;
                     } catch (err) {
                         show(err.message, "err");
                     } finally {

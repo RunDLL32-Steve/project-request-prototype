@@ -880,3 +880,51 @@ select option {
 .grid tbody tr.deleted td {
     background: color-mix(in srgb, var(--err) 14%, var(--card));
 }
+
+/* Admin: portfolio upload dialog */
+.upload-dialog {
+    background: var(--card);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 20px 24px;
+    width: min(640px, 92vw);
+}
+.upload-dialog::backdrop {
+    background: rgba(0, 0, 0, 0.45);
+}
+.upload-dialog h2 {
+    margin: 0 0 4px;
+}
+.upload-file {
+    margin: 0 0 12px;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+}
+.upload-report {
+    max-height: 50vh;
+    overflow: auto;
+}
+.upload-report ul {
+    margin: 6px 0 0;
+    padding-left: 20px;
+    font-size: 13px;
+}
+.upload-warn {
+    color: var(--muted);
+    font-size: 13px;
+}
+.upload-err {
+    color: var(--err);
+    font-weight: 600;
+}
+.upload-ok {
+    color: var(--ok);
+    font-weight: 600;
+}
+.upload-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 16px;
+}

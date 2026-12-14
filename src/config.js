@@ -13,6 +13,10 @@ export const config = {
     clientId: env.ENTRA_CLIENT_ID,
     adminRole: env.ENTRA_ADMIN_ROLE || "Admin",
     userRole: env.ENTRA_USER_ROLE || "Default",
+    // Admins who also hold this role may upload the portfolio workbook from the admin page.
+    uploaderRole: env.ENTRA_UPLOADER_ROLE || "Uploader",
+    // Local dev only (DEV_AUTH): whether the fake dev user also counts as an uploader.
+    devUploader: env.DEV_UPLOADER !== "false",
     ddbTable: env.DDB_TABLE || null,
     prefsTable: env.PREFS_TABLE || null,
     auditTable: env.AUDIT_TABLE || null,

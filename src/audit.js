@@ -8,6 +8,7 @@ export const AUDIT_ACTIONS = {
     requestRestored: "request.restored",
     savedFilterSaved: "savedFilter.saved",
     savedFilterDeleted: "savedFilter.deleted",
+    portfolioImported: "portfolio.imported",
 };
 
 /** Partition key shared by every audit item, so one descending Query lists them newest first. */

@@ -2,6 +2,16 @@
 import jwt from "jsonwebtoken";
 import jwksClient from "jwks-rsa";
 
+/** Role flags from a token's `roles` claim. Uploading needs the Admin role AND the Uploader role. */
+export function userFlags(roles, config) {
+    const held = roles || [];
+    const isAdmin = held.includes(config.adminRole);
+    return {
+        isAdmin,
+        canUpload: isAdmin && held.includes(config.uploaderRole),
+    };
+}
+
 export function createAuth(config) {
     const devAuth = config.devAuth && !config.isProduction;
     const jwks = config.tenantId
@@ -34,9 +44,6 @@ export function createAuth(config) {
             ),
         );
 
-    // Admin = the Entra app role (default "Admin") on the signed-in user's token.
-    const isAdmin = (claims) => (claims.roles || []).includes(config.adminRole);
-
     /** Express middleware: sets req.user = { name, email, isAdmin } or responds 401. */
     async function authenticate(req, res, next) {
         try {
@@ -46,7 +53,8 @@ export function createAuth(config) {
                     id: email.toLowerCase(),
                     name: config.devUserName,
                     email,
-                    isAdmin: isAdmin({ roles: [config.adminRole] }),
+                    isAdmin: true,
+                    canUpload: Boolean(config.devUploader),
                 };
                 return next();
             }
@@ -66,7 +74,10 @@ export function createAuth(config) {
                 return res
                     .status(401)
                     .json({ error: "Token has no user email" });
-            const admin = isAdmin(claims);
+            const { isAdmin: admin, canUpload } = userFlags(
+                claims.roles,
+                config,
+            );
             // Must hold the user role (Default) or the Admin role to use the app at all.
             if (!admin && !(claims.roles || []).includes(config.userRole)) {
                 return res.status(403).json({
@@ -78,6 +89,7 @@ export function createAuth(config) {
                 name: claims.name || email,
                 email,
                 isAdmin: admin,
+                canUpload,
             };
             next();
         } catch (e) {
@@ -91,5 +103,11 @@ export function createAuth(config) {
         next();
     }
 
-    return { authenticate, requireAdmin, devAuth };
+    function requireUploader(req, res, next) {
+        if (!req.user?.canUpload)
+            return res.status(403).json({ error: "Uploader access required" });
+        next();
+    }
+
+    return { authenticate, requireAdmin, requireUploader, devAuth };
 }
