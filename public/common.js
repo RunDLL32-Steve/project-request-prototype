@@ -102,7 +102,7 @@ function renderUserMenu(name, onSignOut) {
         };
         box.append(btn);
     }
-    bar.prepend(box);
+    bar.append(box);
 }
 
 /** Full-page notice shown after Sign out; the app stays hidden until they sign in again. */
