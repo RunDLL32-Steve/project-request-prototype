@@ -26,9 +26,14 @@ const AUDIT_MAX_PAGE_SIZE = 200;
 /** The signed-in user, as recorded on audit entries. */
 const actorOf = (req) => ({ name: req.user.name, email: req.user.email });
 
-export function createApp({ config, store, mailer, log = console }) {
+export function createApp({
+    config,
+    store,
+    mailer,
+    log = console,
+    auth = createAuth(config), // injectable so tests can act as a user with a given role
+}) {
     const app = express();
-    const auth = createAuth(config);
     // Every route keeps the 100 kb limit except the import routes, which use the larger limit but only
     // after authentication and the role checks (so anonymous callers can't make us buffer big bodies).
     const smallJson = express.json({ limit: "100kb" });
@@ -115,6 +120,37 @@ export function createApp({ config, store, mailer, log = console }) {
         async (req, res, next) => {
             try {
                 res.json({ rows: await store.list() });
+            } catch (e) {
+                next(e);
+            }
+        },
+    );
+
+    // Manual entry by an admin: every editable field may be supplied (not just the form's), required
+    // fields must be present. No notification email is sent: the admin is entering it themselves.
+    app.post(
+        "/api/admin/requests",
+        auth.requireAdmin,
+        async (req, res, next) => {
+            try {
+                const body = req.body || {};
+                const values = {};
+                const errors = [];
+                for (const field of FIELDS) {
+                    if (field.readOnly || field.key === "isDeleted") continue;
+                    const r = coerce(field, body[field.key], {
+                        requireIfRequired: true,
+                    });
+                    if (r.error) errors.push(r.error);
+                    else if (r.value !== null) values[field.key] = r.value;
+                }
+                if (errors.length)
+                    return res
+                        .status(400)
+                        .json({ error: errors.join("; "), errors });
+                values.submittedAt = new Date().toISOString();
+                const row = await store.create(values, actorOf(req));
+                res.status(201).json({ projectId: row.projectId, row });
             } catch (e) {
                 next(e);
             }

@@ -55,6 +55,9 @@
                         hidden
                     ></div>
                 </span>
+                <button type="button" id="addBtn" aria-haspopup="dialog">
+                    Add request
+                </button>
                 <button
                     type="button"
                     id="uploadBtn"
@@ -129,6 +132,24 @@
             </div>
             <div id="drawerBody" class="drawer-body"></div>
         </aside>
+
+        <dialog id="addDialog" class="add-dialog" aria-labelledby="addTitle">
+            <form id="addForm" novalidate>
+                <h2 id="addTitle">Add request</h2>
+                <p class="add-note">
+                    Required fields come first. Project ID and Submitted At are
+                    assigned automatically; Status defaults to New.
+                </p>
+                <div id="addError" class="msg err" hidden></div>
+                <div id="addBody" class="add-body"></div>
+                <div class="upload-actions">
+                    <button type="button" id="addCancel" class="btn-secondary">
+                        Cancel
+                    </button>
+                    <button type="submit" id="addSave">Save request</button>
+                </div>
+            </form>
+        </dialog>
 
         <dialog
             id="uploadDialog"
@@ -1263,6 +1284,98 @@
             document.addEventListener("keydown", (e) => {
                 if (e.key === "Escape" && !document.querySelector(".dp-popup"))
                     closeDrawer();
+            });
+
+            // ---- Manual entry (admins) ----
+            const addBtn = document.getElementById("addBtn");
+            const addDialog = document.getElementById("addDialog");
+            const addForm = document.getElementById("addForm");
+            const addBody = document.getElementById("addBody");
+            const addError = document.getElementById("addError");
+            const addSave = document.getElementById("addSave");
+
+            function buildAddForm() {
+                addBody.replaceChildren();
+                addError.hidden = true;
+                // Every grid field the admin may type into; required ones first, then the rest.
+                const editable = fields.filter(
+                    (f) => !f.readOnly && f.key !== "isDeleted",
+                );
+                const groups = [
+                    ["Required", editable.filter((f) => f.required)],
+                    ["Other fields", editable.filter((f) => !f.required)],
+                ];
+                const today = new Date().toISOString().slice(0, 10);
+                for (const [title, list] of groups) {
+                    const sec = document.createElement("section");
+                    sec.className = "dsec";
+                    const h = document.createElement("h3");
+                    h.textContent = title;
+                    const g = document.createElement("div");
+                    g.className = "dgrid";
+                    for (const f of list) {
+                        const wrap = document.createElement("div");
+                        wrap.className =
+                            "dfield" + (f.type === "longtext" ? " wide" : "");
+                        const label = document.createElement("label");
+                        label.textContent = f.label;
+                        if (f.required) label.classList.add("req");
+                        const el = makeInput(
+                            f,
+                            f.key === "requestDate"
+                                ? today
+                                : f.key === "status"
+                                  ? "New"
+                                  : "",
+                        );
+                        el.id = el.name = "a_" + f.key;
+                        el.dataset.key = f.key;
+                        el.required = !!f.required;
+                        label.htmlFor = el.id;
+                        wrap.append(
+                            label,
+                            f.type === "date" ? dateField(el) : el,
+                        );
+                        g.append(wrap);
+                    }
+                    sec.append(h, g);
+                    addBody.append(sec);
+                }
+            }
+
+            addBtn.onclick = () => {
+                buildAddForm();
+                addDialog.showModal();
+                addBody.scrollTop = 0;
+                addBody.querySelector("input, select, textarea")?.focus();
+            };
+            document.getElementById("addCancel").onclick = () =>
+                addDialog.close();
+
+            addForm.addEventListener("submit", async (e) => {
+                e.preventDefault();
+                addError.hidden = true;
+                if (!addForm.reportValidity()) return;
+                const body = {};
+                for (const el of addBody.querySelectorAll("[data-key]"))
+                    if (el.value !== "") body[el.dataset.key] = el.value;
+                addSave.disabled = true;
+                try {
+                    const r = await api("/api/admin/requests", {
+                        method: "POST",
+                        body,
+                    });
+                    rows.push(r.row);
+                    addDialog.close();
+                    render();
+                    errBox.hidden = true;
+                    openDrawer(r.projectId);
+                } catch (err) {
+                    addError.textContent = err.message;
+                    addError.hidden = false;
+                } finally {
+                    addSave.disabled = false;
+                }
             });
 
             // ---- Portfolio upload (only for users with the Admin and Uploader roles) ----

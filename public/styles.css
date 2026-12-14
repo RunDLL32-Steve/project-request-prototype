@@ -882,6 +882,35 @@ select option {
 }
 
 /* Admin: portfolio upload dialog */
+.add-dialog {
+    background: var(--card);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 20px 24px;
+    width: min(760px, 94vw);
+}
+.add-dialog::backdrop {
+    background: rgba(0, 0, 0, 0.45);
+}
+.add-dialog h2 {
+    margin: 0 0 4px;
+}
+.add-note {
+    margin: 0 0 8px;
+    color: var(--muted);
+    font-size: 13px;
+}
+.add-body {
+    max-height: 62vh;
+    overflow: auto;
+    padding-right: 6px;
+}
+.add-body .dfield input,
+.add-body .dfield select,
+.add-body .dfield textarea {
+    width: 100%;
+}
 .upload-dialog {
     background: var(--card);
     color: var(--text);

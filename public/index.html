@@ -59,7 +59,10 @@
                 )) {
                     // Sponsor name/email are filled server-side from the SSO identity,
                     // so they are not shown on the form.
-                    if (f.key === "executiveSponsor" || f.key === "sponsorEmail")
+                    if (
+                        f.key === "executiveSponsor" ||
+                        f.key === "sponsorEmail"
+                    )
                         continue;
                     const label = document.createElement("label");
                     label.htmlFor = f.key;

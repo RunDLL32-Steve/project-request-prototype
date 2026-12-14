@@ -20,6 +20,10 @@ integrations, process automation, data analytics).
   request shows a red **DELETED** banner across the top of its detail panel and is read-only (greyed out in the grid)
   until you **Restore** it (the ↩ button or **Restore** in the panel). Requests are never hard-deleted and their
   Project IDs are never reused. Clear all returns the filters to that default (Is Deleted? = No).
+  **Add request:** the button in the toolbar opens a modal for entering a request by hand. It shows every editable
+  grid field with the required ones first (Project ID and Submitted At are assigned automatically, Is Deleted is
+  handled by Delete/Restore, Status defaults to New). Admins type the Executive Sponsor and Sponsor Email themselves.
+  No notification email is sent, and the audit log records it as a normal request creation by that admin.
 - **`/audit-log` — audit log** (admin only, linked from the admin header). Every request submission, field edit
   (old → new value), request delete/restore, portfolio upload, and saved-filter save/delete, with who made it and when. Stored in UTC, shown in your local
   time zone (hover a time for UTC). Newest first, 50 per page. Each change is written in the same DynamoDB
@@ -245,7 +249,7 @@ Do this in non-prod after every deploy, and again in prod.
 
 1. Open `AppUrl` — you should be redirected to Microsoft sign-in, then see the form (your name/email are not shown; they are recorded automatically).
 2. Submit a test request; the confirmation shows its Project ID. In `/admin` it should list you as Executive Sponsor.
-3. Open `/admin` — the row should appear; edit a cell and reload to confirm it persisted.
+3. Open `/admin` — the row should appear; edit a cell and reload to confirm it persisted. Also try **Add request**: required fields first, and the new row appears and opens.
 4. Open **Audit Log** from the admin header — the submission and your edit should be listed with your name and the
    time in your local time zone (hover the time for UTC).
 5. Check Lambda logs in CloudWatch (`/aws/lambda/<stack>-AppFunction-...`) for errors. An audit-write failure makes
@@ -361,6 +365,7 @@ All `/api/*` routes need a valid Entra bearer token (except `GET /api/auth/confi
 | `GET /api/me`, `GET /api/schema`           | any signed-in user | Current user; field definitions                                                                                                                                                                                                  |
 | `POST /api/requests`                       | any signed-in user | Submit a request                                                                                                                                                                                                                 |
 | `GET /api/admin/requests`                  | admin              | List all requests                                                                                                                                                                                                                |
+| `POST /api/admin/requests`                 | admin              | Manually add a request: any editable field, required fields enforced, no email sent. Returns `{ projectId, row }`                                                                                                                |
 | `PATCH /api/admin/requests/:id`            | admin              | Update fields of a request. `{ "isDeleted": "Yes" }` soft-deletes and `{ "isDeleted": "No" }` restores. `409` if it kept changing under you (reload and retry), or if the request is deleted (only an exact restore is accepted) |
 | `GET`, `PUT /api/admin/prefs`              | admin              | Your column order (and, on GET, your saved filters)                                                                                                                                                                              |
 | `POST /api/admin/saved-filters`            | admin              | Save a filter set (`{ name, filters, search }`); the same name replaces it. Returns the list                                                                                                                                     |
